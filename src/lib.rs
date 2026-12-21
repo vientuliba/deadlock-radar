@@ -1,32 +1,33 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
-// build 6916 / revision 11359858
+// Deadlock build 6916 / revision 11359858.
 const CLIENT_TIMESTAMP: u32 = 0x6b274c7c;
 const CLIENT_SIZE: u32 = 0x447e000;
-const CREATE_MOVE: usize = 0x1994e30;
-const TEAM_COUNT: usize = 0x33fe7a8;
-const TEAM_DATA: usize = 0x33fe7b0;
-const FOW_COUNT: usize = 0x6c8;
-const FOW_DATA: usize = 0x6d0;
-const FOW_STRIDE: usize = 0x60;
-const VISIBLE: usize = 0x41;
-const MAX_TEAMS: i32 = 64;
-const MAX_ENTRIES: i32 = 8192;
-const ENTRIES_PER_READ: usize = 64;
+const MINIMAP_VISIBLE_GETTER: usize = 0x908900;
+const MINIMAP_HEALTH_GETTER: usize = 0x8f7990;
+const ENTITY_LIST: usize = 0x368e9e8;
+const PAWN_VTABLE: usize = 0x27e72c0;
+const CONTROLLER_VTABLE: usize = 0x285cf30;
+const FOW_ENTITY_INDEX: usize = 0x30;
+const FOW_CLASS: usize = 0x38;
+const PAWN_CONTROLLER: usize = 0x1050;
+const CONTROLLER_PAWN: usize = 0x8c0;
+const PLAYER_DATA: usize = 0x908;
+const PLAYER_MAX_HEALTH: usize = 0x10;
+const PLAYER_HEALTH: usize = 0x54;
+const PLAYER_ALIVE: usize = 0x74;
+const CLASS_PLAYER: u32 = 1;
+const CLASS_PLAYER_ALLY: u32 = 2;
 
-fn entry_address(data: usize, count: i32, index: usize) -> Option<usize> {
-    if data < 0x10000 || !(1..=MAX_ENTRIES).contains(&count) || index >= count as usize {
-        return None;
-    }
-    data.checked_add(index.checked_mul(FOW_STRIDE)?)?
-        .checked_add(VISIBLE)
+fn is_player_class(class: u32) -> bool {
+    matches!(class, CLASS_PLAYER | CLASS_PLAYER_ALLY)
 }
 
-fn hidden_entries(snapshot: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    snapshot
-        .chunks(FOW_STRIDE)
-        .enumerate()
-        .filter_map(|(i, entry)| (entry.get(VISIBLE) == Some(&0)).then_some(i))
+fn alive_health_ratio(alive: u8, health: i32, maximum: i32) -> Option<f32> {
+    if alive != 1 || health <= 0 || maximum <= 0 {
+        return None;
+    }
+    Some((health as f32 / maximum as f32).min(1.0))
 }
 
 #[cfg(windows)]
@@ -38,9 +39,12 @@ mod win {
         ptr::null_mut,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
     type Handle = *mut c_void;
-    type CreateMove = unsafe extern "system" fn(*mut c_void, u32, u8);
+    type VisibleGetter = unsafe extern "system" fn(*const c_void) -> u8;
+    type HealthGetter = unsafe extern "system" fn(*const c_void) -> f32;
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_HEALTH: AtomicUsize = AtomicUsize::new(0);
     static CLIENT: AtomicUsize = AtomicUsize::new(0);
 
     #[link(name = "kernel32")]
@@ -52,13 +56,6 @@ mod win {
             process: Handle,
             base: *const c_void,
             out: *mut c_void,
-            size: usize,
-            done: *mut usize,
-        ) -> i32;
-        fn WriteProcessMemory(
-            process: Handle,
-            base: *mut c_void,
-            data: *const c_void,
             size: usize,
             done: *mut usize,
         ) -> i32;
@@ -75,6 +72,7 @@ mod win {
         fn OutputDebugStringA(s: *const u8);
         fn Sleep(ms: u32);
     }
+
     extern "system" {
         fn MH_Initialize() -> i32;
         fn MH_CreateHook(
@@ -84,53 +82,28 @@ mod win {
         ) -> i32;
         fn MH_EnableHook(target: *mut c_void) -> i32;
     }
+
     unsafe fn read<T: Copy>(address: usize) -> Option<T> {
         if address < 0x10000 {
             return None;
         }
-        let mut v = MaybeUninit::<T>::uninit();
+        let mut value = MaybeUninit::<T>::uninit();
         let mut done = 0;
         if ReadProcessMemory(
             GetCurrentProcess(),
             address as _,
-            v.as_mut_ptr() as _,
+            value.as_mut_ptr() as _,
             size_of::<T>(),
             &mut done,
         ) != 0
             && done == size_of::<T>()
         {
-            Some(v.assume_init())
+            Some(value.assume_init())
         } else {
             None
         }
     }
-    unsafe fn set_visible(address: usize) {
-        if read::<u8>(address) == Some(0) {
-            let value = 1u8;
-            let mut done = 0;
-            WriteProcessMemory(
-                GetCurrentProcess(),
-                address as _,
-                &value as *const u8 as _,
-                1,
-                &mut done,
-            );
-        }
-    }
-    unsafe fn read_bytes(address: usize, buffer: &mut [u8]) -> bool {
-        if address < 0x10000 {
-            return false;
-        }
-        let mut done = 0;
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as _,
-            buffer.as_mut_ptr() as _,
-            buffer.len(),
-            &mut done,
-        ) != 0
-            && done == buffer.len()
-    }
+
     unsafe fn client() -> Option<usize> {
         let name: Vec<u16> = "client.dll\0".encode_utf16().collect();
         let base = GetModuleHandleW(name.as_ptr()) as usize;
@@ -145,85 +118,92 @@ mod win {
         {
             return None;
         }
-        let start = base.checked_add(CREATE_MOVE)?;
-        let sig: [u8; 15] = read(start)?;
-        if sig[..4] != [0x85, 0xd2, 0x0f, 0x85]
-            || sig[8..] != [0x48, 0x8b, 0xc4, 0x44, 0x88, 0x40, 0x18]
+        // movzx eax, byte ptr [rcx+0x41]; ret
+        if read::<[u8; 5]>(base.checked_add(MINIMAP_VISIBLE_GETTER)?)?
+            != [0x0f, 0xb6, 0x41, 0x41, 0xc3]
         {
             return None;
         }
         Some(base)
     }
-    unsafe fn reveal(base: usize) {
-        let Some(count) = read::<i32>(base + TEAM_COUNT) else {
-            return;
-        };
-        if !(1..=MAX_TEAMS).contains(&count) {
-            return;
+
+    // Entity identities are grouped into chunks of 512, with a 0x70-byte stride.
+    unsafe fn entity(base: usize, index: u32) -> Option<(usize, u32)> {
+        if index == 0 || index >= 0x7fff {
+            return None;
         }
-        let Some(teams) = read::<usize>(base + TEAM_DATA) else {
-            return;
-        };
-        if teams < 0x10000 {
-            return;
+        let system: usize = read(base.checked_add(ENTITY_LIST)?)?;
+        let chunk: usize = read(system.checked_add((index as usize >> 9) * 8)?)?;
+        let identity = chunk.checked_add((index as usize & 0x1ff) * 0x70)?;
+        let handle: u32 = read(identity.checked_add(0x10)?)?;
+        if handle == u32::MAX || handle & 0x7fff != index {
+            return None;
         }
-        let mut snapshot = [0u8; ENTRIES_PER_READ * FOW_STRIDE];
-        for i in 0..count as usize {
-            let Some(team_slot) = teams.checked_add(i * size_of::<usize>()) else {
-                break;
-            };
-            let Some(team) = read::<usize>(team_slot) else {
-                continue;
-            };
-            if team < 0x10000 {
-                continue;
-            }
-            let (Some(count_addr), Some(data_addr)) =
-                (team.checked_add(FOW_COUNT), team.checked_add(FOW_DATA))
-            else {
-                continue;
-            };
-            let (Some(n), Some(data)) = (read::<i32>(count_addr), read::<usize>(data_addr)) else {
-                continue;
-            };
-            if entry_address(data, n, n.saturating_sub(1) as usize).is_none() {
-                continue;
-            }
-            for first in (0..n as usize).step_by(ENTRIES_PER_READ) {
-                let entries = (n as usize - first).min(ENTRIES_PER_READ);
-                let Some(start) = data.checked_add(first * FOW_STRIDE) else {
-                    break;
-                };
-                let len = (entries - 1) * FOW_STRIDE + VISIBLE + 1;
-                if !read_bytes(start, &mut snapshot[..len]) {
-                    continue;
-                }
-                if read::<usize>(team_slot) != Some(team)
-                    || read::<i32>(count_addr) != Some(n)
-                    || read::<usize>(data_addr) != Some(data)
-                {
-                    break;
-                }
-                for j in hidden_entries(&snapshot[..len]) {
-                    if let Some(address) = entry_address(data, n, first + j) {
-                        set_visible(address);
-                    }
-                }
-            }
+        let object: usize = read(identity)?;
+        if object < 0x10000 {
+            return None;
         }
+        Some((object, handle))
     }
-    unsafe extern "system" fn create_move(input: *mut c_void, slot: u32, arg: u8) {
+
+    unsafe fn controller_health(entry: usize, base: usize) -> Option<f32> {
+        if !is_player_class(read(entry.checked_add(FOW_CLASS)?)?) {
+            return None;
+        }
+        let index: u32 = read(entry.checked_add(FOW_ENTITY_INDEX)?)?;
+        let (pawn, pawn_handle) = entity(base, index)?;
+        if read::<usize>(pawn)? != base.checked_add(PAWN_VTABLE)? {
+            return None;
+        }
+        let controller_handle: u32 = read(pawn.checked_add(PAWN_CONTROLLER)?)?;
+        let (controller, identity_handle) = entity(base, controller_handle & 0x7fff)?;
+        if controller_handle != identity_handle
+            || read::<usize>(controller)? != base.checked_add(CONTROLLER_VTABLE)?
+            || read::<u32>(controller.checked_add(CONTROLLER_PAWN)?)? != pawn_handle
+        {
+            return None;
+        }
+        let data = controller.checked_add(PLAYER_DATA)?;
+        alive_health_ratio(
+            read(data.checked_add(PLAYER_ALIVE)?)?,
+            read(data.checked_add(PLAYER_HEALTH)?)?,
+            read(data.checked_add(PLAYER_MAX_HEALTH)?)?,
+        )
+    }
+
+    unsafe extern "system" fn visible(entry: *const c_void) -> u8 {
+        let class = (entry as usize)
+            .checked_add(FOW_CLASS)
+            .and_then(|address| read::<u32>(address));
+        if class.is_some_and(is_player_class) {
+            return 1;
+        }
         let original = ORIGINAL.load(Ordering::Acquire);
         if original == 0 {
-            return;
+            return 0;
         }
-        let call: CreateMove = std::mem::transmute(original);
-        call(input, slot, arg);
-        let base = CLIENT.load(Ordering::Acquire);
-        if base != 0 {
-            reveal(base);
-        }
+        let call: VisibleGetter = std::mem::transmute(original);
+        call(entry)
     }
+
+    unsafe extern "system" fn health(entry: *const c_void) -> f32 {
+        let original = ORIGINAL_HEALTH.load(Ordering::Acquire);
+        if original == 0 {
+            return 0.0;
+        }
+        let call: HealthGetter = std::mem::transmute(original);
+        let value = call(entry);
+        if value == 0.0 {
+            let base = CLIENT.load(Ordering::Acquire);
+            if base != 0 {
+                if let Some(alive_health) = controller_health(entry as usize, base) {
+                    return alive_health;
+                }
+            }
+        }
+        value
+    }
+
     unsafe extern "system" fn worker(_: Handle) -> u32 {
         let mut pinned = null_mut();
         if GetModuleHandleExW(0x1 | 0x4, worker as *const () as *const u16, &mut pinned) == 0 {
@@ -235,19 +215,17 @@ mod win {
         }
         let Some(base) = client() else {
             OutputDebugStringA(
-                b"Minimap: unsupported client build or CreateMove signature.\0".as_ptr(),
+                b"Minimap: unsupported client build or visibility getter.\0".as_ptr(),
             );
             return 1;
         };
-        let target = (base + CREATE_MOVE) as *mut c_void;
+        let target = (base + MINIMAP_VISIBLE_GETTER) as *mut c_void;
         if MH_Initialize() != 0 {
             OutputDebugStringA(b"Minimap: MinHook initialization failed.\0".as_ptr());
             return 1;
         }
         let mut original: *mut c_void = null_mut();
-        if MH_CreateHook(target, create_move as *mut c_void, &mut original) != 0
-            || original.is_null()
-        {
+        if MH_CreateHook(target, visible as *mut c_void, &mut original) != 0 || original.is_null() {
             OutputDebugStringA(b"Minimap: failed to create hook.\0".as_ptr());
             return 1;
         }
@@ -257,9 +235,29 @@ mod win {
             OutputDebugStringA(b"Minimap: failed to enable hook.\0".as_ptr());
             return 1;
         }
-        OutputDebugStringA(b"Minimap: visibility hook enabled.\0".as_ptr());
+        let health_target = (base + MINIMAP_HEALTH_GETTER) as *mut c_void;
+        if read::<[u8; 5]>(health_target as usize) != Some([0x48, 0x83, 0xec, 0x38, 0xf3]) {
+            OutputDebugStringA(
+                b"Minimap: unsupported health getter; visibility hook remains active.\0".as_ptr(),
+            );
+            return 1;
+        }
+        let mut original_health: *mut c_void = null_mut();
+        if MH_CreateHook(health_target, health as *mut c_void, &mut original_health) != 0
+            || original_health.is_null()
+        {
+            OutputDebugStringA(b"Minimap: health hook creation failed.\0".as_ptr());
+            return 1;
+        }
+        ORIGINAL_HEALTH.store(original_health as usize, Ordering::Release);
+        if MH_EnableHook(health_target) != 0 {
+            OutputDebugStringA(b"Minimap: health hook enable failed.\0".as_ptr());
+            return 1;
+        }
+        OutputDebugStringA(b"Minimap: player visibility and health hooks enabled.\0".as_ptr());
         0
     }
+
     #[no_mangle]
     pub unsafe extern "system" fn DllMain(module: Handle, reason: u32, _: Handle) -> i32 {
         if reason == 1 {
@@ -277,22 +275,22 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn bounds_and_offsets() {
-        assert_eq!(entry_address(0x10000, 2, 0), Some(0x10041));
-        assert_eq!(entry_address(0x10000, 2, 1), Some(0x100a1));
-        assert_eq!(entry_address(0x10000, 2, 2), None);
-        assert_eq!(entry_address(0x10000, 8193, 0), None);
-        assert_eq!(entry_address(usize::MAX, 1, 0), None);
+    fn reveals_players_but_not_objectives_or_camps() {
+        assert!(is_player_class(1));
+        assert!(is_player_class(2));
+        for class in [0, 5, 28, 29, 34, 35, 36, 37, 38, 45, 92, u32::MAX] {
+            assert!(!is_player_class(class), "unexpected class {class}");
+        }
     }
 
     #[test]
-    fn scan_visibility_bytes_including_partial_last_entry() {
-        let mut bytes = vec![0xff; FOW_STRIDE * 2 + VISIBLE + 1];
-        bytes[VISIBLE] = 0;
-        bytes[FOW_STRIDE * 2 + VISIBLE] = 0;
-        assert_eq!(hidden_entries(&bytes).collect::<Vec<_>>(), vec![0, 2]);
-        bytes.truncate(FOW_STRIDE * 2 + VISIBLE);
-        assert_eq!(hidden_entries(&bytes).collect::<Vec<_>>(), vec![0]);
+    fn health_fallback_requires_a_living_player_and_valid_health() {
+        assert_eq!(alive_health_ratio(1, 50, 100), Some(0.5));
+        assert_eq!(alive_health_ratio(1, 120, 100), Some(1.0));
+        assert_eq!(alive_health_ratio(0, 50, 100), None);
+        assert_eq!(alive_health_ratio(1, 0, 100), None);
+        assert_eq!(alive_health_ratio(1, 50, 0), None);
     }
 }
