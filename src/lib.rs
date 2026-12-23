@@ -1,13 +1,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
-// Deadlock build 6916 / revision 11359858.
-const CLIENT_TIMESTAMP: u32 = 0x6b274c7c;
-const CLIENT_SIZE: u32 = 0x447e000;
-const MINIMAP_VISIBLE_GETTER: usize = 0x908900;
-const MINIMAP_HEALTH_GETTER: usize = 0x8f7990;
-const ENTITY_LIST: usize = 0x368e9e8;
-const PAWN_VTABLE: usize = 0x27e72c0;
-const CONTROLLER_VTABLE: usize = 0x285cf30;
+// Deadlock build 6947 / revision 11365052.
+const CLIENT_TIMESTAMP: u32 = 0x6b2b4d9d;
+const CLIENT_SIZE: u32 = 0x4655000;
+const MINIMAP_VISIBLE_GETTER: usize = 0x9a3290;
+const MINIMAP_HEALTH_GETTER: usize = 0x992500;
+const ENTITY_LIST: usize = 0x37c2828;
+const PAWN_VTABLE: usize = 0x28dc9c0;
+const CONTROLLER_VTABLE: usize = 0x2952a90;
 const FOW_ENTITY_INDEX: usize = 0x30;
 const FOW_CLASS: usize = 0x38;
 const PAWN_CONTROLLER: usize = 0x1050;
