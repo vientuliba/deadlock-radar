@@ -1,13 +1,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
-// Deadlock build 6947 / revision 11365052.
-const CLIENT_TIMESTAMP: u32 = 0x6b2b4d9d;
-const CLIENT_SIZE: u32 = 0x4655000;
-const MINIMAP_VISIBLE_GETTER: usize = 0x9a3290;
-const MINIMAP_HEALTH_GETTER: usize = 0x992500;
-const ENTITY_LIST: usize = 0x37c2828;
-const PAWN_VTABLE: usize = 0x28dc9c0;
-const CONTROLLER_VTABLE: usize = 0x2952a90;
+// Deadlock build 6957 / revision 11367257.
+const CLIENT_TIMESTAMP: u32 = 0x6b2cca9d;
+const CLIENT_SIZE: u32 = 0x4659000;
+const MINIMAP_VISIBLE_GETTER: usize = 0x9a4d00;
+const MINIMAP_HEALTH_GETTER: usize = 0x993f70;
+const ENTITY_LIST: usize = 0x37c5828;
+const PAWN_VTABLE: usize = 0x28df7b0;
+const CONTROLLER_VTABLE: usize = 0x29558c8;
 const FOW_ENTITY_INDEX: usize = 0x30;
 const FOW_CLASS: usize = 0x38;
 const PAWN_CONTROLLER: usize = 0x1050;
@@ -16,8 +16,8 @@ const PLAYER_DATA: usize = 0x908;
 const PLAYER_MAX_HEALTH: usize = 0x10;
 const PLAYER_HEALTH: usize = 0x54;
 const PLAYER_ALIVE: usize = 0x74;
-const CLASS_PLAYER: u32 = 1;
-const CLASS_PLAYER_ALLY: u32 = 2;
+const CLASS_PLAYER: u32 = 0x1;
+const CLASS_PLAYER_ALLY: u32 = 0x2;
 
 fn is_player_class(class: u32) -> bool {
     matches!(class, CLASS_PLAYER | CLASS_PLAYER_ALLY)
